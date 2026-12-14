@@ -35,8 +35,8 @@ LL-08, LL-09, LL-10; consolidate prior checkpoints.
 | --- | --- | --- | --- |
 | LL-01 | Corpus contract, repository and inventory | 01 | Initial implementation |
 | LL-02 | Legacy corpus imports | 01 | Candidate: five ZIP profiles tested locally |
-| LL-03 | Integrity, duplicate groups, schema, coverage | 01–02 | Candidate: SQLite, FTS, member hashes and gap tracking; migration pending |
-| LL-04 | Accessible local explorer and search | 01 | Candidate: local HTTP search and source/media views; accessibility qualification pending |
+| LL-03 | Integrity, duplicate groups, schema, coverage | 01–02 | Candidate: schema v2 migration, version-specific stable keys, SQLite/FTS and gap tracking |
+| LL-04 | Accessible local explorer and search | 01 | Candidate: local search, stable record references, explicit media and detailed gap views; accessibility qualification pending |
 | LL-05 | Northlight adapter, supported builds only | 02 | Planned |
 | LL-06 | Multimodal associations and review queue | 02 | Planned |
 | LL-07 | Document, conversation and branch reconstruction | 02 | Planned |
@@ -45,4 +45,4 @@ LL-08, LL-09, LL-10; consolidate prior checkpoints.
 | LL-10 | Adapter SDK and interoperability | 03 | Planned |
 
 ## Next execution
-Continue Pass 01 within the existing release boundary. Reconcile main and PROJECT-STATE; resolve remaining qualification gaps, especially durable identity, migration, document-media association and rendered accessibility. Maintain README and PROJECT-STATE and checkpoint evidence throughout. Report blockers and partial completion honestly; do not defer critical defects or claim deployment without verification.
+Continue Pass 01 within the existing release boundary. Reconcile main and PROJECT-STATE; resolve remaining qualification gaps, especially integrated regression, complete representation/fragment contracts, accessible alternatives and rendered accessibility. Maintain README and PROJECT-STATE and checkpoint evidence throughout. Report blockers and partial completion honestly; do not defer critical defects or claim deployment without verification.

@@ -49,3 +49,14 @@ python -m lorelock.corpus serve --db "C:\Private\Lorelock.sqlite"
 ```
 
 Open http://127.0.0.1:8765/ on the same machine. Stop with Ctrl+C. Keep source ZIP files at their original paths for media access. The server is local-only, not an authenticated multiuser service. Supported profiles: AW2 master NDJSON, Quantum Break selected CSV tables, RCU vault, Resonant and transcript ZIPs, generic CSV/NDJSON/TXT/Markdown. Non-selected members are inventoried, not decoded. The local explorer supports search, type filters, source drill-down and media links; semantic grouping, complete galleries, captions and accessibility qualification remain incomplete.
+
+### Existing databases and relocated archives
+
+Stop the explorer and back up the SQLite database before migration. Schema v2 adds source-record identifiers and exact document-media references without changing existing records or full-text index rows.
+
+```powershell
+python -m lorelock.corpus migrate --db "C:\Private\Lorelock.sqlite"
+python -m lorelock.corpus relocate --db "C:\Private\Lorelock.sqlite" --source-id 1 "D:\Private\Corpus.zip"
+```
+
+New imports automatically initialize or migrate the schema. Source relocation requires the complete archive SHA-256 to match; the source ID is shown on the Sources page. Stable record links identify an exact archive/version/member/locator, not the same narrative object across changed archive versions. Original document images are linked only by explicit source paths. Unresolved references remain visible; image descriptions are not inferred.

@@ -1,5 +1,7 @@
 """Local corpus import and read-only browser explorer (standard library)."""
 import argparse
+from contextlib import closing
+from . import provenance
 import csv
 import hashlib
 import html
@@ -12,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = 1
+VERSION = provenance.VERSION
 MEDIA = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.mp3':'audio/mpeg','.wav':'audio/wav','.ogg':'audio/ogg','.mp4':'video/mp4','.webm':'video/webm'}
 SCHEMA = '''CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, digest TEXT NOT NULL, profile TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, work TEXT NOT NULL, build TEXT NOT NULL, language TEXT NOT NULL, UNIQUE(digest,profile,work,build,language));
 CREATE TABLE IF NOT EXISTS assets(id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id), member TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL, mime TEXT, UNIQUE(source_id,member));
@@ -84,9 +86,13 @@ def import_zip(dbpath, archive, work='', build='', language=''):
     db=connect(dbpath)
     try:
         version=db.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (0,VERSION): raise ValueError('unsupported database version')
-        db.executescript(SCHEMA)
-        db.execute('PRAGMA user_version=1')
+        if version not in (0,1,VERSION): raise ValueError('unsupported database version')
+        if version == 0:
+            if db.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
+                raise ValueError('refusing nonempty unversioned database')
+            db.executescript(SCHEMA)
+            db.execute('PRAGMA user_version=1')
+        provenance.migrate(db)
         with zipfile.ZipFile(archive) as z, db:
             infos=[i for i in z.infolist() if not i.is_dir()]
             names=[i.filename for i in infos]
@@ -124,6 +130,7 @@ def import_zip(dbpath, archive, work='', build='', language=''):
                     db.execute('INSERT INTO gaps VALUES(?,?,?)',(sid,name,type(exc).__name__))
             with archive.open('rb') as f:
                 if digest(f)!=checksum: raise ValueError('archive changed during import')
+            provenance.refresh(db,sid)
             return {'source_id':sid,'profile':p,'assets':len(infos),'records':count,'gaps':db.execute('SELECT count(*) FROM gaps WHERE source_id=?',(sid,)).fetchone()[0]}
     finally: db.close()
 
@@ -141,6 +148,9 @@ def search(db,q='',kind='',page=0):
 
 def serve(dbpath,port):
     dbpath=Path(dbpath).resolve(strict=True)
+    with closing(sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True)) as check:
+        if check.execute('PRAGMA user_version').fetchone()[0] != VERSION:
+            raise ValueError('run the migrate command before serving')
     def esc(v): return html.escape(str(v),quote=True)
     def layout(body):
         return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lorelock local explorer</title><style>body{font:1rem/1.6 system-ui;max-width:70rem;margin:auto;padding:1rem;background:#101820;color:#f2f6f7}a{color:#b3efbb}a:focus-visible,input:focus-visible,button:focus-visible,select:focus-visible{outline:3px solid #ffc879;outline-offset:3px}pre{white-space:pre-wrap;overflow-wrap:anywhere}img,video{max-width:100%}article{border-bottom:1px solid #657882;padding:1rem 0}input,button,select{font:inherit;max-width:100%}</style><a href="#main">Skip to content</a><header><h1>Lorelock / Local explorer</h1><nav><a href="/">Search</a> · <a href="/media">Media</a> · <a href="/sources">Sources &amp; gaps</a></nav></header><main id="main">'+body+'</main></html>').encode()
@@ -152,12 +162,28 @@ def serve(dbpath,port):
                 self.send(b'Invalid host','text/plain',403); return
             u=urlsplit(self.path); q=parse_qs(u.query); get=lambda k:q.get(k,[''])[0]
             try:
-                with sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True) as db:
+                with closing(sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True)) as db:
                     page=min(100000,max(0,int(get('page') or 0)))
                     if u.path=='/record':
-                        row=db.execute('SELECT r.title,r.kind,r.native_id,r.locator,r.body,r.metadata,a.member,a.digest,s.name,s.work,s.build,s.language,s.digest FROM records r JOIN assets a ON a.id=r.asset_id JOIN sources s ON s.id=a.source_id WHERE r.id=?',(int(get('id')),)).fetchone()
+                        if get('key'):
+                            keyrow=db.execute('SELECT record_id FROM record_keys WHERE stable_key=?',(get('key'),)).fetchone()
+                            if not keyrow: self.send(b'Not found','text/plain',404); return
+                            record_id=keyrow[0]
+                        else: record_id=int(get('id'))
+                        row=db.execute('SELECT r.title,r.kind,r.native_id,r.locator,r.body,r.metadata,a.member,a.digest,s.name,s.work,s.build,s.language,s.digest FROM records r JOIN assets a ON a.id=r.asset_id JOIN sources s ON s.id=a.source_id WHERE r.id=?',(record_id,)).fetchone()
                         if not row: self.send(b'Not found','text/plain',404); return
                         body='<h2>'+esc(row[0])+'</h2><p>'+esc(row[1])+' / '+esc(row[2])+'</p><pre>'+esc(row[4])+'</pre><h3>Source and original metadata</h3><pre>'+esc(json.dumps(dict(zip(('locator','metadata','member','member_sha256','archive','work','build','language','archive_sha256'),row[3:4]+row[5:])),indent=2))+'</pre>'
+                        key=db.execute('SELECT stable_key FROM record_keys WHERE record_id=?',(record_id,)).fetchone()[0]
+                        body+='<h3>Stable record reference</h3><p><a href="/record?key='+esc(key)+'">'+esc(key)+'</a></p><h3>Associated source media</h3>'
+                        associated=provenance.links(db,record_id)
+                        if not associated: body+='<p>No explicit media link indexed.</p>'
+                        for aid,member,mime,field in associated:
+                            body+='<article><p><a href="/asset?id='+str(aid)+'">'+esc(member)+'</a> · '+esc(field)+'</p>'
+                            if mime.startswith('image/'):
+                                body+='<img loading="lazy" src="/asset?id='+str(aid)+'" alt="'+esc('Source image: '+member+'; descriptive alternative unavailable')+'">'
+                            body+='</article>'
+                        for expected,field in db.execute('SELECT expected_member,field FROM association_gaps WHERE record_id=?',(record_id,)):
+                            body+='<p>Unresolved reference ('+esc(field)+'): '+esc(expected)+'</p>'
                     elif u.path=='/asset':
                         row=db.execute('SELECT a.member,a.mime,a.digest,s.path,a.bytes FROM assets a JOIN sources s ON s.id=a.source_id WHERE a.id=?',(int(get('id')),)).fetchone()
                         if not row or not row[1] or row[4]>64*1024*1024: self.send(b'Media unavailable','text/plain',404); return
@@ -169,11 +195,21 @@ def serve(dbpath,port):
                         body='<h2>Media inventory</h2><p>Original assets; descriptions and captions may be unavailable.</p>'
                         for aid,name,mime in items[:50]: body+='<article><a href="/asset?id='+str(aid)+'">'+esc(name)+'</a><p>'+esc(mime)+'</p></article>'
                         if len(items)>50: body+='<a href="/media?page='+str(page+1)+'">Next page</a>'
+                    elif u.path=='/gaps':
+                        sid=int(get('source')); body='<h2>Coverage gaps</h2><p><a href="/sources">Back to sources</a></p>'
+                        items=db.execute('SELECT member,reason FROM gaps WHERE source_id=? ORDER BY member,reason LIMIT 51 OFFSET ?',(sid,page*50)).fetchall()
+                        for member,reason in items[:50]: body+='<article><h3>'+esc(member)+'</h3><p>'+esc(reason)+'</p></article>'
+                        if page: body+='<a href="/gaps?source='+str(sid)+'&amp;page='+str(page-1)+'">Previous page</a> '
+                        if len(items)>50: body+='<a href="/gaps?source='+str(sid)+'&amp;page='+str(page+1)+'">Next page</a>'
+                        body+='<h2>Unresolved explicit media references</h2>'
+                        assoc=db.execute('SELECT g.record_id,g.expected_member,g.field FROM association_gaps g JOIN records r ON r.id=g.record_id JOIN assets a ON a.id=r.asset_id WHERE a.source_id=? ORDER BY g.record_id,g.expected_member LIMIT 51 OFFSET ?',(sid,page*50)).fetchall()
+                        for rid,member,field in assoc[:50]: body+='<p><a href="/record?id='+str(rid)+'">'+esc(member)+'</a> · '+esc(field)+'</p>'
+                        if len(assoc)>50: body+='<a href="/gaps?source='+str(sid)+'&amp;page='+str(page+1)+'">More unresolved references</a>'
                     elif u.path=='/sources':
                         body='<h2>Sources and coverage gaps</h2>'
                         for sid,name,work,d in db.execute('SELECT id,name,work,digest FROM sources ORDER BY id'):
                             counts=db.execute('SELECT count(*),count(DISTINCT digest) FROM assets WHERE source_id=?',(sid,)).fetchone(); gaps=db.execute('SELECT count(*) FROM gaps WHERE source_id=?',(sid,)).fetchone()[0]
-                            body+='<article><h3>'+esc(name)+'</h3><p>'+esc(work)+' · '+str(counts[0])+' assets · '+str(counts[1])+' distinct hashes · '+str(gaps)+' unparsed members</p><pre>'+esc(d)+'</pre></article>'
+                            body+='<article><h3>'+esc(name)+'</h3><p>'+esc(work)+' · '+str(counts[0])+' assets · '+str(counts[1])+' distinct hashes · '+str(gaps)+' unparsed members · <a href="/gaps?source='+str(sid)+'">Inspect gaps</a> · Source ID '+str(sid)+'</p><pre>'+esc(d)+'</pre></article>'
                     elif u.path=='/':
                         query=get('q'); kind=get('kind'); results=search(db,query,kind,page)
                         kinds=[r[0] for r in db.execute('SELECT DISTINCT kind FROM records ORDER BY kind')]
@@ -190,7 +226,15 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='command',required=True)
     imp=sub.add_parser('import'); imp.add_argument('archive'); imp.add_argument('--db',required=True); imp.add_argument('--work',default=''); imp.add_argument('--build',default=''); imp.add_argument('--language',default='')
     web=sub.add_parser('serve'); web.add_argument('--db',required=True); web.add_argument('--port',type=int,default=8765)
+    migration=sub.add_parser('migrate'); migration.add_argument('--db',required=True)
+    move=sub.add_parser('relocate'); move.add_argument('--db',required=True); move.add_argument('--source-id',type=int,required=True); move.add_argument('archive')
     args=parser.parse_args()
+    if args.command in ('migrate','relocate'):
+        with closing(connect(Path(args.db).resolve(strict=True))) as db:
+            if args.command=='migrate': provenance.migrate(db)
+            else: provenance.relocate(db,args.source_id,args.archive)
+        print('Completed '+args.command)
+        return
     if args.command=='import': print(json.dumps(import_zip(args.db,args.archive,args.work,args.build,args.language),indent=2))
     else: serve(args.db,args.port)
 
