@@ -1,0 +1,197 @@
+"""Local corpus import and read-only browser explorer (standard library)."""
+import argparse
+import csv
+import hashlib
+import html
+import io
+import json
+import re
+import sqlite3
+import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path, PurePosixPath
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+VERSION = 1
+MEDIA = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.mp3':'audio/mpeg','.wav':'audio/wav','.ogg':'audio/ogg','.mp4':'video/mp4','.webm':'video/webm'}
+SCHEMA = '''CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, digest TEXT NOT NULL, profile TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, work TEXT NOT NULL, build TEXT NOT NULL, language TEXT NOT NULL, UNIQUE(digest,profile,work,build,language));
+CREATE TABLE IF NOT EXISTS assets(id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id), member TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL, mime TEXT, UNIQUE(source_id,member));
+CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL REFERENCES assets(id), locator TEXT NOT NULL, native_id TEXT, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, metadata TEXT NOT NULL, UNIQUE(asset_id,locator));
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title,body,native_id,metadata);
+CREATE INDEX IF NOT EXISTS asset_digest ON assets(digest);
+CREATE INDEX IF NOT EXISTS record_kind ON records(kind);
+CREATE TABLE IF NOT EXISTS gaps(source_id INTEGER NOT NULL REFERENCES sources(id), member TEXT NOT NULL, reason TEXT NOT NULL);
+'''
+
+def connect(path):
+    db = sqlite3.connect(path)
+    db.execute('PRAGMA foreign_keys=ON')
+    return db
+
+def digest(stream):
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024*1024), b''):
+        h.update(chunk)
+    return h.hexdigest()
+
+def profile(names):
+    if any(n.endswith('/data/master_corpus.ndjson') for n in names): return 'aw2'
+    if '01_MASTER/master_strings.csv' in names: return 'qb'
+    if any(n.endswith('/00_CONTROL_CENTER/MASTER_CATALOG.csv') for n in names): return 'rcu'
+    if 'resonant_scene_index.csv' in names or 'CONTROL_RESONANT_Scene_Index.csv' in names: return 'resonant'
+    if any(n.endswith('.json3') for n in names): return 'transcripts'
+    return 'generic'
+
+def classify(p, n):
+    if '/90_ARCHIVE_SUPERSEDED/' in n: return None
+    if p == 'aw2':
+        if n.endswith('/data/master_corpus.ndjson'): return 'source_record'
+        if n.endswith('/data/document_catalog.csv'): return 'document'
+        if n.endswith('/data/computer_email_records.csv'): return 'email'
+        return None
+    if p == 'qb':
+        if n in ('01_MASTER/master_strings.csv','01_MASTER/logical_documents.csv','02_NARRATIVE_OBJECTS/narrative_objects.csv','03_DIALOGUE/dialogue_segments.csv','04_CHARACTER_DIARIES/character_diaries.csv','04_CHARACTER_DIARIES/diary_transcript_blocks.csv','05_RADIO_AND_RECAPS/radio_transcripts.csv','06_TIMELINE/timeline_overview.csv','07_JUNCTIONS/junction_choices.csv','08_QUANTUM_RIPPLES/quantum_ripples.csv'):
+            return {'01_MASTER':'document' if 'logical' in n else 'string','02_NARRATIVE_OBJECTS':'document','03_DIALOGUE':'dialogue','04_CHARACTER_DIARIES':'diary','05_RADIO_AND_RECAPS':'radio','06_TIMELINE':'event','07_JUNCTIONS':'branch','08_QUANTUM_RIPPLES':'ripple'}[n.split('/')[0]]
+        return None
+    if p == 'rcu' and n.endswith('.csv'):
+        return 'catalog' if n.endswith(('MASTER_CATALOG.csv','FBC_LOGICAL_DOCUMENTS.csv','FBC_PDF_PAGE_INDEX.csv','FBC_IMAGE_MANIFEST.csv','TRANSCRIPT_MANIFEST.csv')) else ('research' if '/05_EVIDENCE_SYSTEM/CONTROL_RESONANT/' in n else None)
+    if p == 'transcripts': return 'transcript' if n.endswith(('.clean.txt','.timestamped.txt')) else None
+    if n.endswith(('.txt','.md')): return 'transcript' if 'transcript' in n.lower() else 'text'
+    if p in ('resonant','generic') and n.endswith('.csv'): return 'research'
+    if p == 'generic' and n.endswith(('.jsonl','.ndjson')): return 'source_record'
+    return None
+
+def rows(stream, name):
+    with io.TextIOWrapper(stream, encoding='utf-8-sig', errors='strict', newline='') as text:
+        if name.endswith('.csv'):
+            for i, row in enumerate(csv.DictReader(text), 1):
+                if None in row or any(v is None for v in row.values()): raise ValueError('malformed CSV row')
+                yield 'row:'+str(i), row
+        elif name.endswith(('.jsonl','.ndjson')):
+            for i,line in enumerate(text,1):
+                if line.strip():
+                    row=json.loads(line)
+                    if not isinstance(row,dict): raise ValueError('expected JSON object')
+                    yield 'line:'+str(i),row
+        else: yield 'file', {'text':text.read()}
+
+def pick(row, keys):
+    return next((str(row[k]) for k in keys if row.get(k) not in (None,'')), '')
+
+def import_zip(dbpath, archive, work='', build='', language=''):
+    archive=Path(archive).resolve(strict=True)
+    with archive.open('rb') as f: checksum=digest(f)
+    db=connect(dbpath)
+    try:
+        version=db.execute('PRAGMA user_version').fetchone()[0]
+        if version not in (0,VERSION): raise ValueError('unsupported database version')
+        db.executescript(SCHEMA)
+        db.execute('PRAGMA user_version=1')
+        with zipfile.ZipFile(archive) as z, db:
+            infos=[i for i in z.infolist() if not i.is_dir()]
+            names=[i.filename for i in infos]
+            if len(names)!=len(set(names)): raise ValueError('duplicate ZIP member names')
+            p=profile(names)
+            work=work or {'aw2':'Alan Wake 2','qb':'Quantum Break','rcu':'Remedy corpus','resonant':'Control Resonant','transcripts':'Community transcripts'}.get(p,'Unknown')
+            existing=db.execute('SELECT id FROM sources WHERE digest=? AND profile=? AND work=? AND build=? AND language=?',(checksum,p,work,build,language)).fetchone()
+            if existing: return {'source_id':existing[0],'duplicate_import':True}
+            sid=db.execute('INSERT INTO sources(digest,profile,name,path,work,build,language) VALUES(?,?,?,?,?,?,?)',(checksum,p,archive.name,str(archive),work,build,language)).lastrowid
+            count=0
+            for info in infos:
+                name=info.filename
+                with z.open(info) as f: sha=digest(f)
+                mime=MEDIA.get(PurePosixPath(name).suffix.lower())
+                aid=db.execute('INSERT INTO assets(source_id,member,bytes,digest,mime) VALUES(?,?,?,?,?)',(sid,name,info.file_size,sha,mime)).lastrowid
+                kind=classify(p,name)
+                if not kind:
+                    if not mime: db.execute('INSERT INTO gaps VALUES(?,?,?)',(sid,name,'inventory only; no selected parser'))
+                    continue
+                db.execute('SAVEPOINT member')
+                added=0
+                try:
+                    with z.open(info) as f:
+                        for locator,row in rows(f,name):
+                            native=pick(row,('record_id','doc_id','object_id','RecordID','LogicalRecordID','VideoID','email_id','ID','engine_id','id','key','SourceID'))
+                            title=pick(row,('title','Title','Scene / Event','Quest / Activity','filename','speaker_display','source_key','id')) or PurePosixPath(name).name
+                            body=pick(row,('text','text_plain','body_plain','body','transcription_plain','Scene Summary','Claim','description','Description','source','value'))
+                            meta=json.dumps(row,ensure_ascii=True,sort_keys=True)
+                            rid=db.execute('INSERT INTO records(asset_id,locator,native_id,kind,title,body,metadata) VALUES(?,?,?,?,?,?,?)',(aid,locator,native,kind,title,body,meta)).lastrowid
+                            db.execute('INSERT INTO search(rowid,title,body,native_id,metadata) VALUES(?,?,?,?,?)',(rid,title,body,native,meta))
+                            added+=1
+                    db.execute('RELEASE member'); count+=added
+                except (UnicodeError,ValueError,csv.Error) as exc:
+                    db.execute('ROLLBACK TO member'); db.execute('RELEASE member')
+                    db.execute('INSERT INTO gaps VALUES(?,?,?)',(sid,name,type(exc).__name__))
+            with archive.open('rb') as f:
+                if digest(f)!=checksum: raise ValueError('archive changed during import')
+            return {'source_id':sid,'profile':p,'assets':len(infos),'records':count,'gaps':db.execute('SELECT count(*) FROM gaps WHERE source_id=?',(sid,)).fetchone()[0]}
+    finally: db.close()
+
+def search(db,q='',kind='',page=0):
+    terms=re.findall(r'\w+',q)[:12]
+    match=' AND '.join('"'+t+'"' for t in terms)
+    sql='SELECT r.id,r.kind,r.title,substr(r.body,1,300),s.work FROM records r JOIN assets a ON a.id=r.asset_id JOIN sources s ON s.id=a.source_id'
+    args=[]; conditions=[]
+    if match:
+        sql+=' JOIN search ON search.rowid=r.id'; conditions.append('search MATCH ?'); args.append(match)
+    elif q.strip(): return []
+    if kind: conditions.append('r.kind=?'); args.append(kind)
+    if conditions: sql+=' WHERE '+' AND '.join(conditions)
+    return db.execute(sql+' ORDER BY r.id LIMIT 51 OFFSET ?',(*args,page*50)).fetchall()
+
+def serve(dbpath,port):
+    dbpath=Path(dbpath).resolve(strict=True)
+    def esc(v): return html.escape(str(v),quote=True)
+    def layout(body):
+        return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lorelock local explorer</title><style>body{font:1rem/1.6 system-ui;max-width:70rem;margin:auto;padding:1rem;background:#101820;color:#f2f6f7}a{color:#b3efbb}a:focus-visible,input:focus-visible,button:focus-visible,select:focus-visible{outline:3px solid #ffc879;outline-offset:3px}pre{white-space:pre-wrap;overflow-wrap:anywhere}img,video{max-width:100%}article{border-bottom:1px solid #657882;padding:1rem 0}input,button,select{font:inherit;max-width:100%}</style><a href="#main">Skip to content</a><header><h1>Lorelock / Local explorer</h1><nav><a href="/">Search</a> · <a href="/media">Media</a> · <a href="/sources">Sources &amp; gaps</a></nav></header><main id="main">'+body+'</main></html>').encode()
+    class Handler(BaseHTTPRequestHandler):
+        def send(self,data,mime='text/html; charset=utf-8',status=200):
+            self.send_response(status); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(len(data))); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"); self.end_headers(); self.wfile.write(data)
+        def do_GET(self):
+            if self.headers.get('Host') not in (f'127.0.0.1:{port}',f'localhost:{port}'):
+                self.send(b'Invalid host','text/plain',403); return
+            u=urlsplit(self.path); q=parse_qs(u.query); get=lambda k:q.get(k,[''])[0]
+            try:
+                with sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True) as db:
+                    page=min(100000,max(0,int(get('page') or 0)))
+                    if u.path=='/record':
+                        row=db.execute('SELECT r.title,r.kind,r.native_id,r.locator,r.body,r.metadata,a.member,a.digest,s.name,s.work,s.build,s.language,s.digest FROM records r JOIN assets a ON a.id=r.asset_id JOIN sources s ON s.id=a.source_id WHERE r.id=?',(int(get('id')),)).fetchone()
+                        if not row: self.send(b'Not found','text/plain',404); return
+                        body='<h2>'+esc(row[0])+'</h2><p>'+esc(row[1])+' / '+esc(row[2])+'</p><pre>'+esc(row[4])+'</pre><h3>Source and original metadata</h3><pre>'+esc(json.dumps(dict(zip(('locator','metadata','member','member_sha256','archive','work','build','language','archive_sha256'),row[3:4]+row[5:])),indent=2))+'</pre>'
+                    elif u.path=='/asset':
+                        row=db.execute('SELECT a.member,a.mime,a.digest,s.path,a.bytes FROM assets a JOIN sources s ON s.id=a.source_id WHERE a.id=?',(int(get('id')),)).fetchone()
+                        if not row or not row[1] or row[4]>64*1024*1024: self.send(b'Media unavailable','text/plain',404); return
+                        with zipfile.ZipFile(row[3]) as z, z.open(row[0]) as f: data=f.read(64*1024*1024+1)
+                        if len(data)!=row[4] or hashlib.sha256(data).hexdigest()!=row[2]: self.send(b'Source changed','text/plain',409); return
+                        self.send(data,row[1]); return
+                    elif u.path=='/media':
+                        items=db.execute('SELECT id,member,mime FROM assets WHERE mime IS NOT NULL ORDER BY id LIMIT 51 OFFSET ?',(page*50,)).fetchall()
+                        body='<h2>Media inventory</h2><p>Original assets; descriptions and captions may be unavailable.</p>'
+                        for aid,name,mime in items[:50]: body+='<article><a href="/asset?id='+str(aid)+'">'+esc(name)+'</a><p>'+esc(mime)+'</p></article>'
+                        if len(items)>50: body+='<a href="/media?page='+str(page+1)+'">Next page</a>'
+                    elif u.path=='/sources':
+                        body='<h2>Sources and coverage gaps</h2>'
+                        for sid,name,work,d in db.execute('SELECT id,name,work,digest FROM sources ORDER BY id'):
+                            counts=db.execute('SELECT count(*),count(DISTINCT digest) FROM assets WHERE source_id=?',(sid,)).fetchone(); gaps=db.execute('SELECT count(*) FROM gaps WHERE source_id=?',(sid,)).fetchone()[0]
+                            body+='<article><h3>'+esc(name)+'</h3><p>'+esc(work)+' · '+str(counts[0])+' assets · '+str(counts[1])+' distinct hashes · '+str(gaps)+' unparsed members</p><pre>'+esc(d)+'</pre></article>'
+                    elif u.path=='/':
+                        query=get('q'); kind=get('kind'); results=search(db,query,kind,page)
+                        kinds=[r[0] for r in db.execute('SELECT DISTINCT kind FROM records ORDER BY kind')]
+                        body='<h2>Search corpus</h2><form method="get"><label for="q">Search terms</label> <input id="q" name="q" value="'+esc(query)+'"> <label for="kind">Type</label> <select id="kind" name="kind"><option value="">All</option>'+''.join('<option'+(' selected' if k==kind else '')+'>'+esc(k)+'</option>' for k in kinds)+'</select> <button>Search</button></form><p>'+str(min(len(results),50))+' results on this page.</p>'
+                        for rid,k,title,snippet,work in results[:50]: body+='<article><h3><a href="/record?id='+str(rid)+'">'+esc(title)+'</a></h3><p>'+esc(work)+' / '+esc(k)+'</p><p>'+esc(snippet)+'</p></article>'
+                        if len(results)>50: body+='<a href="/?'+esc(urlencode({'q':query,'kind':kind,'page':page+1}))+'">Next page</a>'
+                    else: self.send(b'Not found','text/plain',404); return
+                self.send(layout(body))
+            except (ValueError,OSError,sqlite3.Error,zipfile.BadZipFile,KeyError): self.send(b'Request unavailable','text/plain',400)
+    with HTTPServer(('127.0.0.1',port),Handler) as server:
+        print(f'Private local explorer: http://127.0.0.1:{port}/',flush=True); server.serve_forever()
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='command',required=True)
+    imp=sub.add_parser('import'); imp.add_argument('archive'); imp.add_argument('--db',required=True); imp.add_argument('--work',default=''); imp.add_argument('--build',default=''); imp.add_argument('--language',default='')
+    web=sub.add_parser('serve'); web.add_argument('--db',required=True); web.add_argument('--port',type=int,default=8765)
+    args=parser.parse_args()
+    if args.command=='import': print(json.dumps(import_zip(args.db,args.archive,args.work,args.build,args.language),indent=2))
+    else: serve(args.db,args.port)
+
+if __name__=='__main__': main()

@@ -6,7 +6,7 @@ A GreenKappa Labs Worlds initiative for local-first narrative preservation, asse
 
 ## Development status
 
-Early foundation (0.1.0). The local inventory utility enumerates regular files, calculates SHA-256 hashes and writes a portable JSONL manifest and coverage report. Engine-specific decoding, transcription, semantic reconstruction, search interfaces and canon management are planned, not implemented.
+Early foundation (0.1.0). The local inventory utility enumerates regular files, calculates SHA-256 hashes and writes a portable JSONL manifest and coverage report. A private local corpus import and search candidate is also available. Engine-specific decoding, transcription, semantic reconstruction and canon management remain planned.
 
 ## Start here
 
@@ -38,3 +38,14 @@ For GitHub Pages, select Settings → Pages → Deploy from a branch → main �
 Remedy Connected Universe materials are a proposed private reference corpus, not bundled content. Lorelock is an independent tool, not affiliated with Remedy Entertainment or any other rights holder. Use only sources you are authorized to access; do not bypass access controls or redistribute protected assets without authorization. No private corpus, raw game assets or credentials belong in this public repository.
 
 Copyright GreenKappa Labs; no open-source license has yet been selected.
+
+## Pass 01 local explorer candidate
+
+Requires Python with SQLite FTS5 support. Keep the database and archives outside the public checkout. Import authorized ZIP packages individually, optionally specifying work, build and language. Unknown values remain blank.
+
+```powershell
+python -m lorelock.corpus import "C:\Private\Corpus.zip" --db "C:\Private\Lorelock.sqlite"
+python -m lorelock.corpus serve --db "C:\Private\Lorelock.sqlite"
+```
+
+Open http://127.0.0.1:8765/ on the same machine. Stop with Ctrl+C. Keep source ZIP files at their original paths for media access. The server is local-only, not an authenticated multiuser service. Supported profiles: AW2 master NDJSON, Quantum Break selected CSV tables, RCU vault, Resonant and transcript ZIPs, generic CSV/NDJSON/TXT/Markdown. Non-selected members are inventoried, not decoded. The local explorer supports search, type filters, source drill-down and media links; semantic grouping, complete galleries, captions and accessibility qualification remain incomplete.

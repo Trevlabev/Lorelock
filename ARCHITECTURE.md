@@ -27,3 +27,6 @@ Design targets: WCAG 2.2 AA, W3C PROV-O, PREMIS, IIIF, Web Annotation, BagIt. Ad
 
 ## Initial implementation
 The inventory CLI writes relative paths, extension, size and SHA-256 for successfully read regular files and explicit failure records for skipped/unreadable paths. It does not decode, classify canon or copy source assets. IDs for logical narrative records remain future work.
+
+## Pass 01 corpus candidate
+SQLite schema version 1 stores source archive digest and private path, archive-member hashes and byte counts, addressable member row/line/file locators, retained original row metadata and explicit unparsed-member gaps. Search uses FTS5 with literal token queries. Integer record IDs are database-local, not durable global identifiers. The loopback read-only HTTP explorer exposes source-backed records, media links and coverage summaries, with no external scripts. Media reads are capped at 64 MiB and checked against the stored digest. No raw archive extraction to filesystem or automatic publication. Full representation and fragment contracts, schema migration, association semantics and accessibility verification are future qualification tasks.
