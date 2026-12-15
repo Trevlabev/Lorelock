@@ -71,3 +71,5 @@ python -m lorelock.corpus alternative --db "C:\Private\Lorelock.sqlite" --asset-
 ```
 
 Use the asset ID shown in a media detail page. Supply authorized UTF-8 plain text, with description or transcript and explicit attribution. Existing alternatives are retained; no original record is overwritten. Timing is displayed only when explicit valid start_seconds/end_seconds fields exist. Audio/video controls and attributed alternatives are provided; synchronized captions and formal accessibility qualification are pending. The audit compares FTS contents, foreign keys and stable-key coverage, not just counts. Import guardrails: 100,000 ZIP entries, 512 MiB per declared member, 8 GiB declared expanded total, 16 Mi characters for whole-text members. These are not a sandbox; use trusted archives only.
+
+The integrated candidate has been exercised against five private legacy archives and passed the full-text content audit. Synthetic HTTP integration and rendered-HTML layout checks are documented in PROJECT-STATE.md; these do not establish WCAG conformance or Windows acceptance. No corpus content is included.

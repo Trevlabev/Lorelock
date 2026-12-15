@@ -157,7 +157,7 @@ def serve(dbpath,port):
             raise ValueError('run the migrate command before serving')
     def esc(v): return html.escape(str(v),quote=True)
     def layout(body):
-        return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lorelock local explorer</title><style>body{font:1rem/1.6 system-ui;max-width:70rem;margin:auto;padding:1rem;background:#101820;color:#f2f6f7}a{color:#b3efbb}a:focus-visible,input:focus-visible,button:focus-visible,select:focus-visible{outline:3px solid #ffc879;outline-offset:3px}pre{white-space:pre-wrap;overflow-wrap:anywhere}img,video{max-width:100%}article{border-bottom:1px solid #657882;padding:1rem 0}input,button,select{font:inherit;max-width:100%}</style><a href="#main">Skip to content</a><header><h1>Lorelock / Local explorer</h1><nav><a href="/">Search</a> · <a href="/media">Media</a> · <a href="/sources">Sources &amp; gaps</a></nav></header><main id="main">'+body+'</main></html>').encode()
+        return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lorelock local explorer</title><style>body{font:1rem/1.6 system-ui;max-width:70rem;margin:auto;padding:1rem;overflow-wrap:anywhere;background:#101820;color:#f2f6f7}a{color:#b3efbb}a:focus-visible,input:focus-visible,button:focus-visible,select:focus-visible{outline:3px solid #ffc879;outline-offset:3px}pre{white-space:pre-wrap;overflow-wrap:anywhere}img,video,audio{max-width:100%}article{border-bottom:1px solid #657882;padding:1rem 0}input,button,select{font:inherit;max-width:100%}</style><a href="#main">Skip to content</a><header><h1>Lorelock / Local explorer</h1><nav><a href="/">Search</a> · <a href="/media">Media</a> · <a href="/sources">Sources &amp; gaps</a></nav></header><main id="main">'+body+'</main></html>').encode()
     class Handler(BaseHTTPRequestHandler):
         def send(self,data,mime='text/html; charset=utf-8',status=200):
             self.send_response(status); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(len(data))); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','no-store'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('Cross-Origin-Resource-Policy','same-origin'); self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"); self.end_headers(); self.wfile.write(data)
@@ -186,7 +186,8 @@ def serve(dbpath,port):
                         for aid,member,mime,field in associated:
                             body+='<article><p><a href="/media-item?id='+str(aid)+'">'+esc(member)+'</a> · '+esc(field)+'</p>'
                             if mime.startswith('image/'):
-                                body+='<img loading="lazy" src="/asset?id='+str(aid)+'" alt="'+esc('Source image: '+member+'; descriptive alternative unavailable')+'">'
+                                alt=next((a[3] for a in access.alternatives(db,aid) if a[0]=='description'),'Source image; descriptive alternative unavailable.')
+                                body+='<img loading="lazy" src="/asset?id='+str(aid)+'" alt="'+esc(alt)+'">'
                             body+='</article>'
                         for expected,field in db.execute('SELECT expected_member,field FROM association_gaps WHERE record_id=?',(record_id,)):
                             body+='<p>Unresolved reference ('+esc(field)+'): '+esc(expected)+'</p>'
@@ -243,6 +244,7 @@ def serve(dbpath,port):
                         kinds=[r[0] for r in db.execute('SELECT DISTINCT kind FROM records ORDER BY kind')]
                         body='<h2>Search corpus</h2><form method="get"><label for="q">Search terms</label> <input id="q" name="q" value="'+esc(query)+'"> <label for="kind">Type</label> <select id="kind" name="kind"><option value="">All</option>'+''.join('<option'+(' selected' if k==kind else '')+'>'+esc(k)+'</option>' for k in kinds)+'</select> <button>Search</button></form><p>'+str(min(len(results),50))+' results on this page.</p>'
                         for rid,k,title,snippet,work in results[:50]: body+='<article><h3><a href="/record?id='+str(rid)+'">'+esc(title)+'</a></h3><p>'+esc(work)+' / '+esc(k)+'</p><p>'+esc(snippet)+'</p></article>'
+                        if page: body+='<a href="/?'+esc(urlencode({'q':query,'kind':kind,'page':page-1}))+'">Previous page</a> '
                         if len(results)>50: body+='<a href="/?'+esc(urlencode({'q':query,'kind':kind,'page':page+1}))+'">Next page</a>'
                     else: self.send(b'Not found','text/plain',404); return
                 self.send(layout(body))
