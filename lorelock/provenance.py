@@ -1,9 +1,10 @@
-"""Schema v2: stable source-record keys and explicit media associations."""
+"""Versioned migrations, stable keys and explicit source media associations."""
+from . import access
 import hashlib
 import json
 from pathlib import Path
 
-VERSION = 2
+VERSION = 3
 
 
 def stable_key(*parts):
@@ -42,24 +43,24 @@ def refresh(db, source_id):
 
 
 def migrate(db):
-    """Atomic, additive migration from schema 1; original rows and FTS untouched."""
+    """Atomic additive migrations from versions 1 and 2."""
     if db.in_transaction:
         raise ValueError('migration requires an idle connection')
-    version = db.execute('PRAGMA user_version').fetchone()[0]
-    if version == VERSION:
-        return
-    if version != 1:
-        raise ValueError('unsupported database version')
     with db:
         db.execute('BEGIN IMMEDIATE')
-        if db.execute('PRAGMA user_version').fetchone()[0] == VERSION:
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version == VERSION:
             return
-        db.execute('CREATE TABLE record_keys(record_id INTEGER PRIMARY KEY REFERENCES records(id), stable_key TEXT NOT NULL UNIQUE)')
-        db.execute('CREATE TABLE asset_links(record_id INTEGER REFERENCES records(id), asset_id INTEGER REFERENCES assets(id), field TEXT NOT NULL, PRIMARY KEY(record_id,asset_id,field))')
-        db.execute('CREATE TABLE association_gaps(record_id INTEGER REFERENCES records(id), expected_member TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY(record_id,expected_member,field))')
-        for (sid,) in db.execute('SELECT id FROM sources ORDER BY id'):
-            refresh(db,sid)
-        db.execute('PRAGMA user_version=2')
+        if version not in (1,2):
+            raise ValueError('unsupported database version')
+        if version == 1:
+            db.execute('CREATE TABLE record_keys(record_id INTEGER PRIMARY KEY REFERENCES records(id), stable_key TEXT NOT NULL UNIQUE)')
+            db.execute('CREATE TABLE asset_links(record_id INTEGER REFERENCES records(id), asset_id INTEGER REFERENCES assets(id), field TEXT NOT NULL, PRIMARY KEY(record_id,asset_id,field))')
+            db.execute('CREATE TABLE association_gaps(record_id INTEGER REFERENCES records(id), expected_member TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY(record_id,expected_member,field))')
+            for (sid,) in db.execute('SELECT id FROM sources ORDER BY id'):
+                refresh(db,sid)
+        access.install(db)
+        db.execute('PRAGMA user_version=3')
 
 
 def relocate(db, source_id, archive):

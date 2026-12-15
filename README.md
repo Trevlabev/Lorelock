@@ -60,3 +60,14 @@ python -m lorelock.corpus relocate --db "C:\Private\Lorelock.sqlite" --source-id
 ```
 
 New imports automatically initialize or migrate the schema. Source relocation requires the complete archive SHA-256 to match; the source ID is shown on the Sources page. Stable record links identify an exact archive/version/member/locator, not the same narrative object across changed archive versions. Original document images are linked only by explicit source paths. Unresolved references remain visible; image descriptions are not inferred.
+
+### Accessible media and integrity audit (schema v3 candidate)
+
+Back up the database and stop the explorer before migration. Run `python -m lorelock.corpus migrate --db "C:\Private\Lorelock.sqlite"` before serving an existing v1/v2 database.
+
+```powershell
+python -m lorelock.corpus audit --db "C:\Private\Lorelock.sqlite"
+python -m lorelock.corpus alternative --db "C:\Private\Lorelock.sqlite" --asset-id 1 --kind description --language en --attribution "Reviewer" "C:\Private\description.txt"
+```
+
+Use the asset ID shown in a media detail page. Supply authorized UTF-8 plain text, with description or transcript and explicit attribution. Existing alternatives are retained; no original record is overwritten. Timing is displayed only when explicit valid start_seconds/end_seconds fields exist. Audio/video controls and attributed alternatives are provided; synchronized captions and formal accessibility qualification are pending. The audit compares FTS contents, foreign keys and stable-key coverage, not just counts. Import guardrails: 100,000 ZIP entries, 512 MiB per declared member, 8 GiB declared expanded total, 16 Mi characters for whole-text members. These are not a sandbox; use trusted archives only.

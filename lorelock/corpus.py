@@ -1,7 +1,7 @@
 """Local corpus import and read-only browser explorer (standard library)."""
 import argparse
 from contextlib import closing
-from . import provenance
+from . import provenance, access
 import csv
 import hashlib
 import html
@@ -75,7 +75,10 @@ def rows(stream, name):
                     row=json.loads(line)
                     if not isinstance(row,dict): raise ValueError('expected JSON object')
                     yield 'line:'+str(i),row
-        else: yield 'file', {'text':text.read()}
+        else:
+            body=text.read(16*1024*1024+1)
+            if len(body)>16*1024*1024: raise ValueError('text member exceeds 16 Mi characters')
+            yield 'file', {'text':body}
 
 def pick(row, keys):
     return next((str(row[k]) for k in keys if row.get(k) not in (None,'')), '')
@@ -86,7 +89,7 @@ def import_zip(dbpath, archive, work='', build='', language=''):
     db=connect(dbpath)
     try:
         version=db.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (0,1,VERSION): raise ValueError('unsupported database version')
+        if version not in (0,1,2,VERSION): raise ValueError('unsupported database version')
         if version == 0:
             if db.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
                 raise ValueError('refusing nonempty unversioned database')
@@ -94,6 +97,7 @@ def import_zip(dbpath, archive, work='', build='', language=''):
             db.execute('PRAGMA user_version=1')
         provenance.migrate(db)
         with zipfile.ZipFile(archive) as z, db:
+            access.archive_budget(z.infolist())
             infos=[i for i in z.infolist() if not i.is_dir()]
             names=[i.filename for i in infos]
             if len(names)!=len(set(names)): raise ValueError('duplicate ZIP member names')
@@ -156,7 +160,7 @@ def serve(dbpath,port):
         return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lorelock local explorer</title><style>body{font:1rem/1.6 system-ui;max-width:70rem;margin:auto;padding:1rem;background:#101820;color:#f2f6f7}a{color:#b3efbb}a:focus-visible,input:focus-visible,button:focus-visible,select:focus-visible{outline:3px solid #ffc879;outline-offset:3px}pre{white-space:pre-wrap;overflow-wrap:anywhere}img,video{max-width:100%}article{border-bottom:1px solid #657882;padding:1rem 0}input,button,select{font:inherit;max-width:100%}</style><a href="#main">Skip to content</a><header><h1>Lorelock / Local explorer</h1><nav><a href="/">Search</a> · <a href="/media">Media</a> · <a href="/sources">Sources &amp; gaps</a></nav></header><main id="main">'+body+'</main></html>').encode()
     class Handler(BaseHTTPRequestHandler):
         def send(self,data,mime='text/html; charset=utf-8',status=200):
-            self.send_response(status); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(len(data))); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"); self.end_headers(); self.wfile.write(data)
+            self.send_response(status); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(len(data))); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','no-store'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('Cross-Origin-Resource-Policy','same-origin'); self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"); self.end_headers(); self.wfile.write(data)
         def do_GET(self):
             if self.headers.get('Host') not in (f'127.0.0.1:{port}',f'localhost:{port}'):
                 self.send(b'Invalid host','text/plain',403); return
@@ -173,17 +177,40 @@ def serve(dbpath,port):
                         row=db.execute('SELECT r.title,r.kind,r.native_id,r.locator,r.body,r.metadata,a.member,a.digest,s.name,s.work,s.build,s.language,s.digest FROM records r JOIN assets a ON a.id=r.asset_id JOIN sources s ON s.id=a.source_id WHERE r.id=?',(record_id,)).fetchone()
                         if not row: self.send(b'Not found','text/plain',404); return
                         body='<h2>'+esc(row[0])+'</h2><p>'+esc(row[1])+' / '+esc(row[2])+'</p><pre>'+esc(row[4])+'</pre><h3>Source and original metadata</h3><pre>'+esc(json.dumps(dict(zip(('locator','metadata','member','member_sha256','archive','work','build','language','archive_sha256'),row[3:4]+row[5:])),indent=2))+'</pre>'
+                        span=access.timing(row[5])
+                        if span is not None: body+='<p>Source timing: '+esc(span[0])+' to '+esc(span[1])+' seconds (explicit source fields)</p>'
                         key=db.execute('SELECT stable_key FROM record_keys WHERE record_id=?',(record_id,)).fetchone()[0]
                         body+='<h3>Stable record reference</h3><p><a href="/record?key='+esc(key)+'">'+esc(key)+'</a></p><h3>Associated source media</h3>'
                         associated=provenance.links(db,record_id)
                         if not associated: body+='<p>No explicit media link indexed.</p>'
                         for aid,member,mime,field in associated:
-                            body+='<article><p><a href="/asset?id='+str(aid)+'">'+esc(member)+'</a> · '+esc(field)+'</p>'
+                            body+='<article><p><a href="/media-item?id='+str(aid)+'">'+esc(member)+'</a> · '+esc(field)+'</p>'
                             if mime.startswith('image/'):
                                 body+='<img loading="lazy" src="/asset?id='+str(aid)+'" alt="'+esc('Source image: '+member+'; descriptive alternative unavailable')+'">'
                             body+='</article>'
                         for expected,field in db.execute('SELECT expected_member,field FROM association_gaps WHERE record_id=?',(record_id,)):
                             body+='<p>Unresolved reference ('+esc(field)+'): '+esc(expected)+'</p>'
+                    elif u.path=='/media-item':
+                        aid=int(get('id'))
+                        item=db.execute('SELECT member,mime,bytes,digest FROM assets WHERE id=? AND mime IS NOT NULL',(aid,)).fetchone()
+                        if not item: self.send(b'Not found','text/plain',404); return
+                        member,mime,size,checksum=item
+                        body='<h2>'+esc(member)+'</h2><p>Asset ID '+str(aid)+' · '+esc(mime)+' · '+str(size)+' bytes</p>'
+                        alts=access.alternatives(db,aid)
+                        url='/asset?id='+str(aid)
+                        if size>64*1024*1024: body+='<p>Original exceeds the browser delivery limit.</p>'
+                        elif mime.startswith('image/'):
+                            alt=next((a[3] for a in alts if a[0]=='description'),'Source image; descriptive alternative unavailable.')
+                            body+='<img src="'+url+'" alt="'+esc(alt)+'">'
+                        elif mime.startswith(('audio/','video/')):
+                            tag=mime.split('/')[0]
+                            body+='<'+tag+' controls preload="none" src="'+url+'"></'+tag+'>'
+                        body+='<p><a href="'+url+'">Open original media</a></p><h3>Attributed alternatives</h3>'
+                        if not alts: body+='<p>No supplied description or transcript. Accessibility gap remains.</p>'
+                        for kind,lang,attribution,content,sha in alts:
+                            body+='<article><h4>'+esc(kind)+' · '+esc(lang)+'</h4><p>Attribution: '+esc(attribution)+'</p><pre>'+esc(content)+'</pre><p>Input SHA-256: '+esc(sha)+'</p></article>'
+                        if mime.startswith('video/'): body+='<p>Timed captions are not yet supported.</p>'
+                        body+='<h3>Original member SHA-256</h3><pre>'+esc(checksum)+'</pre>'
                     elif u.path=='/asset':
                         row=db.execute('SELECT a.member,a.mime,a.digest,s.path,a.bytes FROM assets a JOIN sources s ON s.id=a.source_id WHERE a.id=?',(int(get('id')),)).fetchone()
                         if not row or not row[1] or row[4]>64*1024*1024: self.send(b'Media unavailable','text/plain',404); return
@@ -193,7 +220,8 @@ def serve(dbpath,port):
                     elif u.path=='/media':
                         items=db.execute('SELECT id,member,mime FROM assets WHERE mime IS NOT NULL ORDER BY id LIMIT 51 OFFSET ?',(page*50,)).fetchall()
                         body='<h2>Media inventory</h2><p>Original assets; descriptions and captions may be unavailable.</p>'
-                        for aid,name,mime in items[:50]: body+='<article><a href="/asset?id='+str(aid)+'">'+esc(name)+'</a><p>'+esc(mime)+'</p></article>'
+                        for aid,name,mime in items[:50]: body+='<article><a href="/media-item?id='+str(aid)+'">'+esc(name)+'</a><p>'+esc(mime)+'</p></article>'
+                        if page: body+='<a href="/media?page='+str(page-1)+'">Previous page</a> '
                         if len(items)>50: body+='<a href="/media?page='+str(page+1)+'">Next page</a>'
                     elif u.path=='/gaps':
                         sid=int(get('source')); body='<h2>Coverage gaps</h2><p><a href="/sources">Back to sources</a></p>'
@@ -228,7 +256,20 @@ def main():
     web=sub.add_parser('serve'); web.add_argument('--db',required=True); web.add_argument('--port',type=int,default=8765)
     migration=sub.add_parser('migrate'); migration.add_argument('--db',required=True)
     move=sub.add_parser('relocate'); move.add_argument('--db',required=True); move.add_argument('--source-id',type=int,required=True); move.add_argument('archive')
+    audit=sub.add_parser('audit'); audit.add_argument('--db',required=True)
+    alt=sub.add_parser('alternative'); alt.add_argument('--db',required=True); alt.add_argument('--asset-id',type=int,required=True); alt.add_argument('--kind',choices=access.KINDS,required=True); alt.add_argument('--language',required=True); alt.add_argument('--attribution',required=True); alt.add_argument('file')
     args=parser.parse_args()
+    if args.command=='audit':
+        with closing(sqlite3.connect(Path(args.db).resolve(strict=True).as_uri()+'?mode=ro',uri=True)) as db:
+            if db.execute('PRAGMA user_version').fetchone()[0]!=VERSION: raise ValueError('run migrate before audit')
+            result=access.audit(db)
+        print(json.dumps(result,indent=2))
+        raise SystemExit(0 if result['passed'] else 1)
+    if args.command=='alternative':
+        with closing(connect(Path(args.db).resolve(strict=True))) as db:
+            provenance.migrate(db)
+            print(json.dumps({'alternative_id':access.add(db,args.asset_id,args.kind,args.language,args.attribution,args.file)}))
+        return
     if args.command in ('migrate','relocate'):
         with closing(connect(Path(args.db).resolve(strict=True))) as db:
             if args.command=='migrate': provenance.migrate(db)

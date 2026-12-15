@@ -26,7 +26,7 @@ class ProvenanceTests(unittest.TestCase):
     def test_migration_keys_links_and_gaps(self):
         with sqlite3.connect(':memory:') as db:
             fixture(db); migrate(db); migrate(db)
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],2)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],3)
             self.assertEqual(db.execute('SELECT count(*) FROM records').fetchone()[0],2)
             self.assertEqual(len(links(db,1)),1)
             self.assertEqual(links(db,1)[0][0],2)
@@ -54,3 +54,15 @@ class ProvenanceTests(unittest.TestCase):
             with self.assertRaises(ValueError): migrate(db)
             self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],1)
             self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='record_keys'").fetchone())
+
+    def test_v2_to_v3_preserves_keys(self):
+        with sqlite3.connect(':memory:') as db:
+            fixture(db); migrate(db)
+            keys=db.execute('SELECT * FROM record_keys ORDER BY record_id').fetchall()
+            db.execute('DROP TABLE alternatives')
+            db.execute('PRAGMA user_version=2')
+            db.commit()
+            migrate(db)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],3)
+            self.assertEqual(db.execute('SELECT * FROM record_keys ORDER BY record_id').fetchall(),keys)
+            self.assertEqual(db.execute('SELECT count(*) FROM alternatives').fetchone()[0],0)
